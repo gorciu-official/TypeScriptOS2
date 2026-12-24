@@ -1,6 +1,7 @@
-import * as com1 from './drivers/com1.js';
+import { log, MessageType } from "./lib/logger";  
 
-com1.init();
+log(MessageType.Log, "main", "Test");
+log(MessageType.Warn, "main", "Test");
+log(MessageType.Error, "main", "Test");
 
-for (;;)
-    com1.print("meow\n");
+for (;;);

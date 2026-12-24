@@ -36,7 +36,7 @@ function lex(src: string): Token[] {
         // kolejność ma znaczenie: dłuższe operatory najpierw
         [
             "punct",
-            /=>|===|!==|>>>=|<<=|>>=|>>>|==|!=|<=|>=|<<|>>|&&|\|\||\+\+|--|[+\-*\/%&|^]=|[(){};,.+\-*\/%<>=!&|^~]/y,
+            /=>|===|!==|>>>=|<<=|>>=|>>>|==|!=|<=|>=|<<|>>|&&|\|\||\+\+|--|[+\-*\/%&|^]=|[(){}\[\];:,.+\-*\/%<>=!&|^~]/y,
         ],
     ];
     let pos = 0, line = 1, newlineBefore = false;
@@ -84,16 +84,22 @@ type Expr =
     | { type: "String"; value: string }
     | { type: "Number"; value: number }
     | { type: "Identifier"; name: string }
+    | { type: "Array"; elements: Expr[] }
     | { type: "Member"; object: Expr; property: string }
+    | { type: "Index"; object: Expr; index: Expr }
     | { type: "Call"; callee: Expr; args: Expr[] }
     | { type: "Arrow"; body: Stmt[] }
+    | { type: "FunctionExpr"; params: string[]; body: Stmt[] } // tylko dla enumów
+    | { type: "Object"; props: { key: Expr; value: Expr }[] } // enumy i stałe tablice
     | { type: "Unary"; op: string; arg: Expr }
     | { type: "Binary"; op: string; left: Expr; right: Expr }
-    | { type: "Assign"; op: string; name: string; value: Expr }
-    | { type: "Update"; op: string; name: string; prefix: boolean };
+    | { type: "Assign"; op: string; target: Expr; value: Expr }
+    | { type: "Update"; op: string; target: Expr; prefix: boolean };
 type DeclKind = "let" | "const" | "var";
 type Decl = { name: string; init?: Expr };
+type Case = { test?: Expr; body: Stmt[] }; // brak test = default
 type Stmt =
+    | { type: "Switch"; value: Expr; cases: Case[] }
     | { type: "ExprStmt"; expr: Expr }
     | { type: "Var"; kind: DeclKind; decls: Decl[] }
     | { type: "Function"; name: string; params: string[]; body: Stmt[] }
@@ -107,7 +113,7 @@ type Stmt =
     | { type: "Empty" };
 
 const KEYWORDS = new Set(
-    "let const var function return if else for while do break continue new class switch"
+    "let const var function return if else for while do break continue new class switch case default"
         .split(" "),
 );
 
@@ -123,6 +129,8 @@ const PRECEDENCE: Record<string, number> = {
 const ASSIGN_OPS = new Set(
     "= += -= *= /= %= &= |= ^= <<= >>= >>>=".split(" "),
 );
+
+const assignable = (e: Expr) => e.type === "Identifier" || e.type === "Index";
 
 function parse(tokens: Token[]): Stmt[] {
     let pos = 0;
@@ -168,6 +176,43 @@ function parse(tokens: Token[]): Stmt[] {
         return test;
     }
 
+    // lista wyrażeń po przecinku, aż do znaku zamykającego (dozwolony końcowy przecinek)
+    function list(close: string): Expr[] {
+        const items: Expr[] = [];
+        while (!eat(close)) {
+            items.push(expression());
+            if (!is(close)) expect(",");
+        }
+        return items;
+    }
+
+    function parameters(): string[] {
+        const params: string[] = [];
+        expect("(");
+        while (!eat(")")) {
+            params.push(name());
+            if (!is(")")) expect(",");
+        }
+        return params;
+    }
+
+    function switchStatement(): Stmt {
+        const value = condition();
+        const cases: Case[] = [];
+        expect("{");
+        while (!eat("}")) {
+            let test: Expr | undefined;
+            if (eatWord("case")) test = expression();
+            else if (!eatWord("default")) fail("oczekiwano 'case' lub 'default'");
+            else if (cases.some((c) => !c.test)) fail("drugi 'default'");
+            expect(":");
+            const body: Stmt[] = [];
+            while (!is("}") && !isWord("case") && !isWord("default")) body.push(statement());
+            cases.push({ test, body });
+        }
+        return { type: "Switch", value, cases };
+    }
+
     function declaration(): Stmt {
         const kind = next().value as DeclKind;
         const decls: Decl[] = [];
@@ -190,14 +235,10 @@ function parse(tokens: Token[]): Stmt[] {
         }
         if (eatWord("function")) {
             const id = name();
-            const params: string[] = [];
-            expect("(");
-            while (!eat(")")) {
-                params.push(name());
-                if (!is(")")) expect(",");
-            }
+            const params = parameters();
             return { type: "Function", name: id, params, body: block() };
         }
+        if (eatWord("switch")) return switchStatement();
         if (eatWord("return")) {
             const value = atEnd() ? undefined : expression();
             semi();
@@ -239,10 +280,9 @@ function parse(tokens: Token[]): Stmt[] {
     function expression(): Expr {
         const left = binary(1);
         if (peek().kind === "punct" && ASSIGN_OPS.has(peek().value)) {
-            if (left.type !== "Identifier") fail("można przypisać tylko do zmiennej");
+            if (!assignable(left)) fail("można przypisać tylko do zmiennej lub elementu tablicy");
             const op = next().value;
-            const { name } = left as { name: string };
-            return { type: "Assign", op, name, value: expression() };
+            return { type: "Assign", op, target: left, value: expression() };
         }
         return left;
     }
@@ -258,8 +298,8 @@ function parse(tokens: Token[]): Stmt[] {
     }
 
     function update(op: string, target: Expr, prefix: boolean): Expr {
-        if (target.type !== "Identifier") return fail(`'${op}' wymaga zmiennej`);
-        return { type: "Update", op, name: target.name, prefix };
+        if (!assignable(target)) return fail(`'${op}' wymaga zmiennej lub elementu tablicy`);
+        return { type: "Update", op, target, prefix };
     }
 
     function unary(): Expr {
@@ -284,15 +324,36 @@ function parse(tokens: Token[]): Stmt[] {
             if (eat(".")) {
                 if (peek().kind !== "ident") fail("oczekiwano nazwy po '.'");
                 expr = { type: "Member", object: expr, property: next().value };
+            } else if (eat("[")) {
+                const index = expression();
+                expect("]");
+                expr = { type: "Index", object: expr, index };
             } else if (eat("(")) {
-                const args: Expr[] = [];
-                while (!eat(")")) {
-                    args.push(expression());
-                    if (!is(")")) expect(",");
-                }
-                expr = { type: "Call", callee: expr, args };
+                expr = { type: "Call", callee: expr, args: list(")") };
             } else return expr;
         }
+    }
+
+    // { a: 1, "b": 2, 3: 4, [E.A]: 5 }, '{' już zjedzone
+    function objectLiteral(): Expr {
+        const props: { key: Expr; value: Expr }[] = [];
+        while (!eat("}")) {
+            let key: Expr;
+            if (eat("[")) {
+                key = expression();
+                expect("]");
+            } else {
+                const t = peek();
+                if (t.kind === "number") key = { type: "Number", value: Number(t.value) };
+                else if (t.kind === "string" || t.kind === "ident") key = { type: "String", value: t.value };
+                else fail("oczekiwano klucza");
+                next();
+            }
+            expect(":");
+            props.push({ key: key!, value: expression() });
+            if (!is("}")) expect(",");
+        }
+        return { type: "Object", props };
     }
 
     function primary(): Expr {
@@ -303,6 +364,10 @@ function parse(tokens: Token[]): Stmt[] {
         if (t.kind === "number") {
             return next(), { type: "Number", value: Number(t.value) };
         }
+        if (eatWord("function")) {
+            const params = parameters();
+            return { type: "FunctionExpr", params, body: block() };
+        }
         if (t.kind === "ident") {
             // nie ma osobnego typu bool: true/false to 1/0
             if (t.value === "true" || t.value === "false") {
@@ -310,6 +375,8 @@ function parse(tokens: Token[]): Stmt[] {
             }
             return { type: "Identifier", name: name() };
         }
+        if (eat("{")) return objectLiteral();
+        if (eat("[")) return { type: "Array", elements: list("]") };
         if (eat("(")) {
             // '()' to początek arrow function, inaczej zwykłe nawiasy
             if (eat(")")) {
@@ -391,9 +458,104 @@ function varNames(s: Stmt | undefined): string[] {
             return varNames(s.body);
         case "For":
             return [...varNames(s.init), ...varNames(s.body)];
+        case "Switch":
+            return s.cases.flatMap((c) => c.body.flatMap(varNames));
         default:
             return [];
     }
+}
+
+// ───────────── ENUMY ─────────────
+interface Enum {
+    members: Map<string, Expr>;
+    lookup: Map<number | string, Expr>; // dla dostępu z niestałym kluczem
+}
+
+function constant(e: Expr): number | undefined {
+    if (e.type === "Number") return e.value;
+    if (e.type === "Unary" && e.op === "-" && e.arg.type === "Number") return -e.arg.value;
+}
+
+// rozpoznaje wyjście tsc/esbuild: (function (E2) {...})(E || (E = {}))
+function matchEnum(s: Stmt): [string, Enum] | undefined {
+    if (s.type !== "ExprStmt" || s.expr.type !== "Call") return;
+    const { callee, args } = s.expr;
+    if (callee.type !== "FunctionExpr" || callee.params.length !== 1 || args.length !== 1) return;
+    const [arg] = args;
+    if (arg.type !== "Binary" || arg.op !== "||" || arg.left.type !== "Identifier") return;
+    const param = callee.params[0];
+    const result: Enum = { members: new Map(), lookup: new Map() };
+
+    // E2["klucz"] = wartość
+    const entry = (e: Expr) => {
+        if (
+            e.type !== "Assign" || e.op !== "=" || e.target.type !== "Index" ||
+            e.target.object.type !== "Identifier" || e.target.object.name !== param
+        ) return;
+        return { key: e.target.index, value: e.value };
+    };
+
+    for (const line of callee.body) {
+        const outer = line.type === "ExprStmt" ? entry(line.expr) : undefined;
+        if (!outer) return;
+        const inner = entry(outer.key); // liczbowy: E2[E2["A"] = 0] = "A"
+        const { key, value } = inner ?? outer;
+        if (key.type !== "String") return;
+        const n = constant(value);
+        if (n === undefined && value.type !== "String") return;
+        result.members.set(key.value, value);
+        if (inner && n !== undefined) result.lookup.set(n, key);
+    }
+    return [arg.left.name, result];
+}
+
+// literał, ujemna liczba albo E.A / E["A"] ze znanego enuma
+function fold(e: Expr, enums: Map<string, Enum>): Expr {
+    if (e.type === "String" || e.type === "Number") return e;
+    const n = constant(e);
+    if (n !== undefined) return { type: "Number", value: n };
+    if ((e.type === "Member" || e.type === "Index") && e.object.type === "Identifier") {
+        const key = e.type === "Member" ? e.property : e.index.type === "String" ? e.index.value : undefined;
+        const found = key === undefined ? undefined : enums.get(e.object.name)?.members.get(key);
+        if (found) return fold(found, enums);
+    }
+    throw new Error("obiekt może zawierać tylko stałe klucze i wartości");
+}
+
+function table(props: { key: Expr; value: Expr }[], enums: Map<string, Enum>): Enum {
+    const result: Enum = { members: new Map(), lookup: new Map() };
+    for (const prop of props) {
+        const key = fold(prop.key, enums) as Extract<Expr, { type: "String" | "Number" }>;
+        const value = fold(prop.value, enums);
+        const text = String(key.value);
+        // w JS o[1] i o["1"] to to samo
+        const n = Number(text);
+        result.members.set(text, value);
+        result.lookup.set(String(n) === text ? n : text, value);
+    }
+    return result;
+}
+
+function extractEnums(program: Stmt[]) {
+    const enums = new Map<string, Enum>();
+    const rest = program.filter((s) => {
+        const found = matchEnum(s);
+        if (found) enums.set(...found);
+        return !found;
+    });
+    // usuwamy też "var E;" i obiekty-tablice, w C ich nie ma
+    const cleaned = rest.map((s): Stmt => {
+        if (s.type !== "Var") return s;
+        const decls = s.decls.filter((d) => {
+            if (d.init?.type === "Object") {
+                enums.set(d.name, table(d.init.props, enums));
+                return false;
+            }
+            return d.init || !enums.has(d.name);
+        });
+        return { ...s, decls };
+    });
+    return { enums, rest: cleaned };
 }
 
 const indent = (code: string) => code.replace(/^(?=.)/gm, "    ");
@@ -403,11 +565,14 @@ interface Scope {
     boundary: boolean; // true = początek funkcji
 }
 
-function generate(program: Stmt[]): string {
+function generate(source: Stmt[]): string {
+    const { enums, rest: program } = extractEnums(source);
     const lambdas: string[] = [];
+    const arrays: string[] = []; // statyczna pamięć dla tablic
     let counter = 0;
     let inFunction = false;
     let loopDepth = 0;
+    let switchDepth = 0;
 
     const globals: Scope = { vars: new Map(), boundary: false };
     let scopes: Scope[] = [globals];
@@ -473,6 +638,80 @@ function generate(program: Stmt[]): string {
     const op = (name: string) => `js_compiler_internal$${name}`;
     const truthy = (e: Expr) => `${op("truthy")}(${expr(e)})`;
 
+    // daje 'use' l-wartość C; obiekt i indeks są obliczane dokładnie raz
+    function lvalue(target: Expr, use: (c: string) => string): string {
+        if (target.type === "Identifier") return use(writable(target.name));
+        if (target.type !== "Index") throw new Error(`nie można przypisać do: ${target.type}`);
+        return ordered([expr(target.object), expr(target.index)], ([a, i]) => {
+            const ref = `js$ref$${counter++}`;
+            return `${T} *${ref} = ${op("at")}(${a}, ${i}); ${use(`(*${ref})`)}`;
+        });
+    }
+
+    // nowa statyczna tablica; każde miejsce w kodzie ma własny, jeden bufor
+    function storage(length: number): string {
+        const name = `js$arr$${counter++}`;
+        arrays.push(`static ${T} ${name}[${Math.max(length, 1)}];`);
+        return name;
+    }
+
+    // Array(N): N elementów undefined, N musi być stałą
+    function sizedArray(args: Expr[]): string {
+        const [size] = args;
+        if (args.length !== 1 || size.type !== "Number" || !Number.isInteger(size.value)) {
+            throw new Error("Array(n) wymaga jednej stałej liczby całkowitej");
+        }
+        const store = storage(size.value);
+        const i = `js$tmp$${counter++}`;
+        return `({ for (size_t ${i} = 0; ${i} < ${size.value}; ${i}++) ${store}[${i}] = ${UNDEFINED}; ` +
+            `${op("array")}(${store}, ${size.value}); })`;
+    }
+
+    // E.A, E["A"], E[n]; undefined gdy to nie jest dostęp do enuma
+    function enumAccess(object: Expr, key: Expr): string | undefined {
+        if (object.type !== "Identifier" || scopes.some((s) => s.vars.has(object.name))) return;
+        const found = enums.get(object.name);
+        if (!found) return;
+        if (key.type === "String") {
+            const value = found.members.get(key.value);
+            if (!value) throw new Error(`brak w enumie: ${object.name}.${key.value}`);
+            return expr(value);
+        }
+        // niestały klucz: łańcuch porównań
+        return ordered([expr(key)], ([k]) =>
+            [...found.lookup].reduceRight(
+                (other, [id, value]) => {
+                    const c = typeof id === "number" ? cNumber(id) : cString(id);
+                    return `${op("truthy")}(${op("eq")}(${k}, ${c})) ? ${expr(value)} : (${other})`;
+                },
+                UNDEFINED,
+            ));
+    }
+
+    function switchCode(s: Extract<Stmt, { type: "Switch" }>): string {
+        return scoped(false, () => {
+            if (s.cases.some((c) => c.body.some((x) => x.type === "Var" && x.kind !== "var"))) {
+                throw new Error("let/const w case wymaga klamer { }");
+            }
+            // C nie zrobi switcha po strukturze: wybieramy numer case'a, resztę robi C
+            const value = `js$tmp$${counter++}`;
+            const match = `js$tmp$${counter++}`;
+            let code = `${T} ${value} = ${expr(s.value)};\n`;
+            code += `int ${match} = ${s.cases.findIndex((c) => !c.test)};\n`;
+            const tests = s.cases.flatMap((c, i) =>
+                c.test
+                    ? [`if (${op("truthy")}(${op("eq")}(${value}, ${expr(c.test)}))) ${match} = ${i};\n`]
+                    : []
+            );
+            code += tests.join("else ");
+            switchDepth++;
+            const clauses = s.cases.map((c, i) => `case ${i}: ;\n${indent(body(c.body))}`).join("");
+            switchDepth--;
+            code += `switch (${match}) {\n${clauses}}\n`;
+            return `{\n${indent(code)}}\n`;
+        });
+    }
+
     function expr(e: Expr): string {
         switch (e.type) {
             case "String":
@@ -482,9 +721,22 @@ function generate(program: Stmt[]): string {
             case "Identifier":
                 if (e.name === "undefined") return UNDEFINED;
                 return lookup(e.name).c;
-            case "Member":
+            case "Array": {
+                const values = e.elements.map(expr);
+                const store = storage(values.length);
+                // najpierw wszystkie wartości, potem zapis: a = [a[1], a[0]] działa
+                return ordered(values, (n) =>
+                    n.map((v, i) => `${store}[${i}] = ${v}; `).join("") +
+                    `${op("array")}(${store}, ${n.length})`);
+            }
+            case "Index":
+                return enumAccess(e.object, e.index) ?? ordered([expr(e.object), expr(e.index)], ([a, i]) => `*${op("at")}(${a}, ${i})`);
+            case "Member": {
+                const member = enumAccess(e.object, { type: "String", value: e.property });
+                if (member) return member;
                 if (e.property !== "length") throw new Error(`nieznana właściwość: ${e.property}`);
                 return `${op("length")}(${expr(e.object)})`;
+            }
             case "Unary":
                 return `${op(UNARY[e.op])}(${expr(e.arg)})`;
             case "Binary": {
@@ -500,20 +752,20 @@ function generate(program: Stmt[]): string {
                 }
                 return ordered([left, right], (n) => `${op(BINARY[e.op])}(${n.join(", ")})`);
             }
-            case "Assign": {
-                const target = writable(e.name);
-                if (e.op === "=") return `(${target} = ${expr(e.value)})`;
-                const fn = op(BINARY[e.op.slice(0, -1)]);
-                return ordered([target, expr(e.value)], ([a, b]) => `${target} = ${fn}(${a}, ${b})`);
-            }
-            case "Update": {
-                const target = writable(e.name);
-                const fn = op(e.op === "++" ? "add" : "sub");
-                return ordered([`${op("plus")}(${target})`], ([old]) => {
-                    const set = `${target} = ${fn}(${old}, ${cNumber(1)})`;
-                    return e.prefix ? set : `${set}; ${old}`;
+            case "Assign":
+                return lvalue(e.target, (target) => {
+                    if (e.op === "=") return `(${target} = ${expr(e.value)})`;
+                    const fn = op(BINARY[e.op.slice(0, -1)]);
+                    return ordered([target, expr(e.value)], ([a, b]) => `${target} = ${fn}(${a}, ${b})`);
                 });
-            }
+            case "Update":
+                return lvalue(e.target, (target) => {
+                    const fn = op(e.op === "++" ? "add" : "sub");
+                    return ordered([`${op("plus")}(${target})`], ([old]) => {
+                        const set = `${target} = ${fn}(${old}, ${cNumber(1)})`;
+                        return e.prefix ? set : `${set}; ${old}`;
+                    });
+                });
             case "Call": {
                 if (e.callee.type === "Arrow") {
                     if (e.args.length) {
@@ -524,6 +776,9 @@ function generate(program: Stmt[]): string {
                 if (e.callee.type === "Member" && e.callee.property === "charCodeAt") {
                     const values = [e.callee.object, e.args[0] ?? { type: "Number", value: 0 } as Expr].map(expr);
                     return ordered(values, (n) => `${op("char_code_at")}(${n.join(", ")})`);
+                }
+                if (e.callee.type === "Identifier" && e.callee.name === "Array" && !userFunctions.has("Array")) {
+                    return sizedArray(e.args);
                 }
                 const name = path(e.callee);
                 const isUser = e.callee.type === "Identifier" &&
@@ -599,9 +854,13 @@ function generate(program: Stmt[]): string {
             case "Return":
                 if (!inFunction) throw new Error("return poza funkcją");
                 return `return ${s.value ? expr(s.value) : UNDEFINED};\n`;
+            case "Switch":
+                return switchCode(s);
             case "Break":
             case "Continue":
-                if (!loopDepth) throw new Error(`${s.type.toLowerCase()} poza pętlą`);
+                if (!loopDepth && !(s.type === "Break" && switchDepth)) {
+                    throw new Error(`${s.type.toLowerCase()} poza pętlą`);
+                }
                 return `${s.type.toLowerCase()};\n`;
             case "Empty":
                 return "";
@@ -612,9 +871,10 @@ function generate(program: Stmt[]): string {
 
     // generuje ciało funkcji z czystymi zakresami lokalnymi
     function fnBody(params: string[], stmts: Stmt[]): string {
-        const saved = { inFunction, loopDepth };
+        const saved = { inFunction, loopDepth, switchDepth };
         inFunction = true;
         loopDepth = 0;
+        switchDepth = 0;
         const code = scoped(true, () => {
             // parametry jako "var", bo 'var' może je powtórzyć
             const names = params.map((p) => declare(p, "var"));
@@ -627,7 +887,7 @@ function generate(program: Stmt[]): string {
             head += hoistVars(stmts).map((c) => `${T} ${c} = ${UNDEFINED};\n`).join("");
             return head + body(stmts) + `return ${UNDEFINED};\n`;
         });
-        ({ inFunction, loopDepth } = saved);
+        ({ inFunction, loopDepth, switchDepth } = saved);
         return indent(code);
     }
 
@@ -673,6 +933,7 @@ function generate(program: Stmt[]): string {
     scopes = [globals];
     return [
         RUNTIME,
+        ...(arrays.length ? [arrays.join("\n") + "\n"] : []),
         ...(declarations.length ? [declarations.join("\n") + "\n"] : []),
         ...lambdas,
         ...functions,

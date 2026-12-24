@@ -40,23 +40,34 @@ typedef __builtin_va_list va_list;
 #define va_end(ap)         __builtin_va_end(ap)
 
 // yay builtins
-typedef enum { JS_UNDEFINED, JS_STRING, JS_NUMBER } js_compiler_internal$type;
-typedef struct {
+typedef enum { JS_UNDEFINED, JS_STRING, JS_NUMBER, JS_ARRAY } js_compiler_internal$type;
+typedef struct js_compiler_internal$value {
     js_compiler_internal$type type;
     const char *str;
     size_t len;
     int64_t num;
+    struct js_compiler_internal$value *items; // only for JS_ARRAY
 } js_compiler_internal$js_value;
 
-static js_compiler_internal$js_value js_compiler_internal$undefined(void) { return (js_compiler_internal$js_value){ JS_UNDEFINED, (const char*)NULL, 0, 0 }; }
-static js_compiler_internal$js_value js_compiler_internal$string(const char *s, size_t len) { return (js_compiler_internal$js_value){ JS_STRING, s, len, 0 }; }
-static js_compiler_internal$js_value js_compiler_internal$number(int64_t n) { return (js_compiler_internal$js_value){ JS_NUMBER, (const char*)NULL, 0, n }; }
+static js_compiler_internal$js_value js_compiler_internal$undefined(void) { return (js_compiler_internal$js_value){ JS_UNDEFINED, (const char*)NULL, 0, 0, NULL }; }
+static js_compiler_internal$js_value js_compiler_internal$string(const char *s, size_t len) { return (js_compiler_internal$js_value){ JS_STRING, s, len, 0, NULL }; }
+static js_compiler_internal$js_value js_compiler_internal$number(int64_t n) { return (js_compiler_internal$js_value){ JS_NUMBER, (const char*)NULL, 0, n, NULL }; }
+static inline js_compiler_internal$js_value js_compiler_internal$array(js_compiler_internal$js_value *items, size_t len) { return (js_compiler_internal$js_value){ JS_ARRAY, (const char*)NULL, len, 0, items }; }
+
+// pointer to an element; traps on non-arrays, non-number and out of bounds indexes
+static inline js_compiler_internal$js_value *js_compiler_internal$at(
+    js_compiler_internal$js_value a, js_compiler_internal$js_value index) {
+    if (a.type != JS_ARRAY || index.type != JS_NUMBER) __builtin_trap();
+    if ((uint64_t)index.num >= a.len) __builtin_trap(); // negatives wrap to huge
+    return &a.items[index.num];
+}
 
 static inline int64_t js_compiler_internal$to_number(js_compiler_internal$js_value v) {
     return v.type == JS_NUMBER ? v.num : 0;
 }
 
 static inline int js_compiler_internal$truthy(js_compiler_internal$js_value v) {
+    if (v.type == JS_ARRAY) return 1;
     if (v.type == JS_STRING) return v.len != 0;
     return v.type == JS_NUMBER && v.num != 0;
 }
@@ -66,6 +77,7 @@ static inline int js_compiler_internal$equals(
     if (a.type != b.type) return 0;
     if (a.type == JS_NUMBER) return a.num == b.num;
     if (a.type == JS_UNDEFINED) return 1;
+    if (a.type == JS_ARRAY) return a.items == b.items;
     if (a.len != b.len) return 0;
     for (size_t i = 0; i < a.len; i++)
         if (a.str[i] != b.str[i]) return 0;
@@ -119,7 +131,7 @@ static inline JS_V js_compiler_internal$mod(JS_V a, JS_V b) {
 }
 
 static inline JS_V js_compiler_internal$length(JS_V s) {
-    if (s.type != JS_STRING) __builtin_trap();
+    if (s.type != JS_STRING && s.type != JS_ARRAY) __builtin_trap();
     return js_compiler_internal$number(s.len);
 }
 
