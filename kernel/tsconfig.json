@@ -3,8 +3,8 @@
         "target": "ES2015",
         "module": "ES2015",
         "outDir": "../target/js",
-        "rootDir": ".",
+        "rootDir": "src",
         "strict": true
     },
-    "include": ["**/*.ts"]
+    "include": ["src/**/*.ts"]
 }

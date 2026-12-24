@@ -5,7 +5,7 @@ all: kernel
 	mkdir -p target/iso_root/boot
 	mkdir -p target/iso_root/boot/limine
 	cp ./target/kernel.bin target/iso_root/boot/kernel.bin 
-	cp ./kernel/limine.conf target/iso_root/boot
+	cp ./kernel/meta/limine.conf target/iso_root/boot
 	git clone https://github.com/Limine-Bootloader/Limine --branch v11.x-binary --depth 1 target/limine
 	cp target/limine/limine-bios.sys target/iso_root/boot/limine/
 	cp target/limine/limine-bios-cd.bin target/iso_root/boot/limine/
@@ -28,7 +28,7 @@ kernel: deps
 	mkdir -p target/c
 	deno run -A ./transpiler/main.ts ./target/out.js ./target/c/kernel.c
 	find kernel -type f \( -name '*.c' -o -name '*.h' \) -exec cp {} target/c/ \;
-	gcc target/c/*.c -mgeneral-regs-only -Itarget/c -static -ffreestanding -nostdlib -fno-stack-protector -Tkernel/linker.ld -g -o target/kernel.bin
+	gcc target/c/*.c -mgeneral-regs-only -Itarget/c -static -ffreestanding -nostdlib -fno-stack-protector -Tkernel/meta/linker.ld -g -o target/kernel.bin
 
 deps:
 	@echo "Installing Typescript and ESBuild from NPM"
