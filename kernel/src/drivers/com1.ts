@@ -9,7 +9,7 @@ const LCR: number = COM1 + 3;
 const MCR: number = COM1 + 4;
 const LSR: number = COM1 + 5;
 
-export function com1_init(): void {
+export function init(): void {
     outb(IER, 0x00);
     outb(LCR, 0x80);
     outb(DATA, 0x01);
@@ -19,19 +19,19 @@ export function com1_init(): void {
     outb(MCR, 0x0B);
 }
 
-function com1_ready(): boolean {
+function ready(): boolean {
     return (inb(LSR) & 0x20) !== 0;
 }
 
-function com1_putchar(c: number): void {
-    while (!com1_ready()) {
+function putchar(c: number): void {
+    while (!ready()) {
     }
 
     outb(DATA, c & 0xFF);
 }
 
-export function com1_print(s: string): void {
+export function print(s: string): void {
     for (let i: number = 0; i < s.length; i++) {
-        com1_putchar(s.charCodeAt(i));
+        putchar(s.charCodeAt(i));
     }
 }

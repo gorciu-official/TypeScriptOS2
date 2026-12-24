@@ -1,6 +1,6 @@
 import * as com1 from './drivers/com1.js';
 
-com1.com1_init();
+com1.init();
 
 for (;;)
-    com1.com1_print("meow\n");
+    com1.print("meow\n");
