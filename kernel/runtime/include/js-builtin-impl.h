@@ -1,36 +1,10 @@
 #pragma once
 
+#include "int-defs.h"
+
 // null and int* definitions stolen from Utopia
 //  (Utopia stole them from AurorOS)
 #define NULL ((void*)0)
-
-typedef signed char int8;
-typedef unsigned char uint8;
-
-typedef signed short int16;
-typedef unsigned short uint16;
-
-typedef signed int int32;
-typedef unsigned int uint32;
-
-typedef signed long long int64;
-typedef unsigned long long uint64;
-
-typedef unsigned long size_t;
-typedef unsigned long uintptr_t;
-typedef signed long   intptr_t;
-
-typedef signed char int8_t;
-typedef unsigned char uint8_t;
-
-typedef signed short int16_t;
-typedef unsigned short uint16_t;
-
-typedef signed int int32_t;
-typedef unsigned int uint32_t;
-
-typedef signed long long int64_t;
-typedef unsigned long long uint64_t;
 
 // yet another stolen Utopia code
 typedef __builtin_va_list va_list;
@@ -38,6 +12,10 @@ typedef __builtin_va_list va_list;
 #define va_start(ap, last) __builtin_va_start(ap, last)
 #define va_arg(ap, type)   __builtin_va_arg(ap, type)
 #define va_end(ap)         __builtin_va_end(ap)
+
+// provided by the kernel
+extern void *malloc(size_t size);
+extern void free(void *ptr);
 
 // yay builtins
 typedef enum { JS_UNDEFINED, JS_STRING, JS_NUMBER, JS_ARRAY } js_compiler_internal$type;
@@ -47,12 +25,13 @@ typedef struct js_compiler_internal$value {
     size_t len;
     int64_t num;
     struct js_compiler_internal$value *items; // only for JS_ARRAY
+    int heap; // str comes from malloc
 } js_compiler_internal$js_value;
 
-static js_compiler_internal$js_value js_compiler_internal$undefined(void) { return (js_compiler_internal$js_value){ JS_UNDEFINED, (const char*)NULL, 0, 0, NULL }; }
-static js_compiler_internal$js_value js_compiler_internal$string(const char *s, size_t len) { return (js_compiler_internal$js_value){ JS_STRING, s, len, 0, NULL }; }
-static js_compiler_internal$js_value js_compiler_internal$number(int64_t n) { return (js_compiler_internal$js_value){ JS_NUMBER, (const char*)NULL, 0, n, NULL }; }
-static inline js_compiler_internal$js_value js_compiler_internal$array(js_compiler_internal$js_value *items, size_t len) { return (js_compiler_internal$js_value){ JS_ARRAY, (const char*)NULL, len, 0, items }; }
+static js_compiler_internal$js_value js_compiler_internal$undefined(void) { return (js_compiler_internal$js_value){ JS_UNDEFINED, (const char*)NULL, 0, 0, NULL, 0 }; }
+static js_compiler_internal$js_value js_compiler_internal$string(const char *s, size_t len) { return (js_compiler_internal$js_value){ JS_STRING, s, len, 0, NULL, 0 }; }
+static js_compiler_internal$js_value js_compiler_internal$number(int64_t n) { return (js_compiler_internal$js_value){ JS_NUMBER, (const char*)NULL, 0, n, NULL, 0 }; }
+static inline js_compiler_internal$js_value js_compiler_internal$array(js_compiler_internal$js_value *items, size_t len) { return (js_compiler_internal$js_value){ JS_ARRAY, (const char*)NULL, len, 0, items, 0 }; }
 
 // pointer to an element; traps on non-arrays, non-number and out of bounds indexes
 static inline js_compiler_internal$js_value *js_compiler_internal$at(
@@ -82,6 +61,56 @@ static inline int js_compiler_internal$equals(
     for (size_t i = 0; i < a.len; i++)
         if (a.str[i] != b.str[i]) return 0;
     return 1;
+}
+
+// frees heap strings, does nothing for anything else (literals are safe)
+static inline void js_compiler_internal$release(js_compiler_internal$js_value v) {
+    if (v.type == JS_STRING && v.heap) free((void *)v.str);
+}
+
+// text of a value inside ${}; numbers are written into buf
+static inline size_t js_compiler_internal$text(
+    js_compiler_internal$js_value v, char buf[24], const char **out) {
+    if (v.type == JS_STRING) { *out = v.str; return v.len; }
+    if (v.type == JS_UNDEFINED) { *out = "undefined"; return 9; }
+    if (v.type != JS_NUMBER) __builtin_trap(); // arrays are not supported
+    uint64_t n = v.num < 0 ? 0 - (uint64_t)v.num : (uint64_t)v.num;
+    size_t pos = 24;
+    do { buf[--pos] = (char)('0' + n % 10); n /= 10; } while (n);
+    if (v.num < 0) buf[--pos] = '-';
+    *out = buf + pos;
+    return 24 - pos;
+}
+
+static inline js_compiler_internal$js_value js_compiler_internal$template(
+    const js_compiler_internal$js_value *parts, size_t count) {
+    char buf[24];
+    const char *text;
+    size_t len = 0;
+    for (size_t i = 0; i < count; i++)
+        len += js_compiler_internal$text(parts[i], buf, &text);
+
+    char *result = (char *)malloc(len + 1);
+    if (!result) __builtin_trap();
+    size_t pos = 0;
+    for (size_t i = 0; i < count; i++) {
+        size_t n = js_compiler_internal$text(parts[i], buf, &text);
+        for (size_t j = 0; j < n; j++) result[pos++] = text[j];
+    }
+    result[pos] = 0;
+
+    js_compiler_internal$js_value v = js_compiler_internal$string(result, len);
+    v.heap = 1;
+    return v;
+}
+
+static inline js_compiler_internal$js_value js$__builtin_free(int argc, ...) {
+    if (argc != 1) __builtin_trap();
+    va_list ap;
+    va_start(ap, argc);
+    js_compiler_internal$release(va_arg(ap, js_compiler_internal$js_value));
+    va_end(ap);
+    return js_compiler_internal$undefined();
 }
 
 #define JS_V js_compiler_internal$js_value

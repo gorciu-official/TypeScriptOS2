@@ -1,5 +1,4 @@
-declare function __builtin_port_read(port: number): number;
-declare function __builtin_port_write(port: number, value: number): void;
+import '../../lib/ffi.js';
 
 export function inb(port: number): number {
     return __builtin_port_read(port);

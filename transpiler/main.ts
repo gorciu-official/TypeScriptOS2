@@ -1,7 +1,9 @@
 // deno run --allow-read --allow-write js2c.ts input.js out.c
 
 // ───────────── LEXER ─────────────
-type Kind = "ident" | "string" | "number" | "punct" | "eof";
+type Kind =
+    | "ident" | "string" | "number" | "punct" | "eof"
+    | "tpl_full" | "tpl_head" | "tpl_mid" | "tpl_tail"; // kawałki `a ${b} c`
 interface Token {
     kind: Kind;
     value: string;
@@ -41,7 +43,37 @@ function lex(src: string): Token[] {
     ];
     let pos = 0, line = 1, newlineBefore = false;
 
+    // dla każdego otwartego ${ : liczba niedomkniętych '{' w środku
+    const braces: number[] = [];
+    const chunk = /((?:\\[\s\S]|\$(?!\{)|[^\\`$])*)(`|\$\{)/y;
+
+    // czyta tekst szablonu po '`' (head) albo po '}' zamykającym ${
+    function template(head: boolean) {
+        chunk.lastIndex = pos + 1;
+        const match = chunk.exec(src);
+        if (!match) throw new SyntaxError(`linia ${line}: niezamknięty szablon`);
+        const [, raw, end] = match;
+        const open = end !== "`";
+        const kind: Kind = head ? (open ? "tpl_head" : "tpl_full") : (open ? "tpl_mid" : "tpl_tail");
+        tokens.push({ kind, value: unescape(raw.replace(/\r\n?/g, "\n")), line, newlineBefore });
+        newlineBefore = false;
+        line += raw.split("\n").length - 1;
+        pos = chunk.lastIndex;
+        if (open) braces.push(0);
+    }
+
     outer: while (pos < src.length) {
+        if (src[pos] === "`") {
+            template(true);
+            continue;
+        }
+        if (src[pos] === "}" && braces.at(-1) === 0) {
+            braces.pop();
+            template(false);
+            continue;
+        }
+        if (braces.length && src[pos] === "{") braces[braces.length - 1]++;
+        if (braces.length && src[pos] === "}") braces[braces.length - 1]--;
         for (const [kind, re] of rules) {
             re.lastIndex = pos;
             const text = re.exec(src)?.[0];
@@ -63,6 +95,7 @@ function lex(src: string): Token[] {
             `linia ${line}: nieoczekiwany znak '${src[pos]}'`,
         );
     }
+    if (braces.length) throw new SyntaxError(`linia ${line}: niezamknięty szablon`);
     tokens.push({ kind: "eof", value: "<eof>", line, newlineBefore: true });
     return tokens;
 }
@@ -83,6 +116,7 @@ function unescape(s: string): string {
 type Expr =
     | { type: "String"; value: string }
     | { type: "Number"; value: number }
+    | { type: "Template"; parts: Expr[] }
     | { type: "Identifier"; name: string }
     | { type: "Array"; elements: Expr[] }
     | { type: "Member"; object: Expr; property: string }
@@ -356,9 +390,27 @@ function parse(tokens: Token[]): Stmt[] {
         return { type: "Object", props };
     }
 
+    function template(): Expr {
+        const parts: Expr[] = [];
+        const text = () => {
+            const { value } = next();
+            if (value) parts.push({ type: "String", value });
+        };
+        text(); // tpl_head
+        while (true) {
+            parts.push(expression());
+            if (peek().kind === "tpl_tail") break;
+            if (peek().kind !== "tpl_mid") fail("oczekiwano '}'");
+            text();
+        }
+        text(); // tpl_tail
+        return { type: "Template", parts };
+    }
+
     function primary(): Expr {
         const t = peek();
-        if (t.kind === "string") {
+        if (t.kind === "tpl_head") return template();
+        if (t.kind === "string" || t.kind === "tpl_full") {
             return next(), { type: "String", value: t.value };
         }
         if (t.kind === "number") {
@@ -404,7 +456,8 @@ const BUILTINS: Set<string> = new Set([
     "js$__builtin_memory_write",
     "js$__builtin_memory_read",
     "js$__builtin_port_read",
-    "js$__builtin_port_write"
+    "js$__builtin_port_write",
+    "js$__builtin_free"
 ]);
 
 const T = "js_compiler_internal$js_value";
@@ -712,12 +765,29 @@ function generate(source: Stmt[]): string {
         });
     }
 
+    // jeden malloc na cały wynik
+    function templateCode(parts: Expr[]): string {
+        return ordered(parts.map(expr), (names) => {
+            const list = `js$parts$${counter++}`;
+            const result = `js$tmp$${counter++}`;
+            // zagnieżdżony szablon jest już skopiowany i nikt inny go nie widzi
+            const frees = names
+                .filter((_, i) => parts[i].type === "Template")
+                .map((n) => `${op("release")}(${n}); `)
+                .join("");
+            return `${T} ${list}[] = { ${names.join(", ")} }; ` +
+                `${T} ${result} = ${op("template")}(${list}, ${names.length}); ${frees}${result}`;
+        });
+    }
+
     function expr(e: Expr): string {
         switch (e.type) {
             case "String":
                 return cString(e.value);
             case "Number":
                 return cNumber(e.value);
+            case "Template":
+                return templateCode(e.parts);
             case "Identifier":
                 if (e.name === "undefined") return UNDEFINED;
                 return lookup(e.name).c;

@@ -6,4 +6,4 @@ One of the people I know, specifically Catflare, forced Claude to make an operat
 
 No Claude was used, so I used MIT + No Claude license for more larp.
 
-Transpiler is clankered.
+Transpiler copy-pasted from the original Typescript OS.
